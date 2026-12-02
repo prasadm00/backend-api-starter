@@ -1,11 +1,14 @@
 /**
  * Background worker process (run separately from the API server).
  *
- * Does two jobs:
+ * Does three jobs:
  *  1. Consumes the "ecommerce-events" BullMQ queue and sends notification emails.
  *  2. Polls the transactional outbox table and publishes pending events to that
  *     queue. It runs here so the API can commit an order or payment without
  *     needing Redis to be reachable at that moment.
+ *  3. Sweeps abandoned orders and releases their reserved stock.
+ *
+ * This process must run in production alongside the API (`npm run worker:prod`).
  */
 import { Worker, type Job } from "bullmq";
 import { prisma } from "../config/prisma.js";
@@ -16,6 +19,7 @@ import {
   bullMqQueueService,
 } from "../common/queue/bullmqQueue.service.js";
 import { flushOutboxBatch } from "../common/queue/outbox.service.js";
+import { expireStaleOrders } from "../modules/payments/order-expiry.service.js";
 
 interface EmailPayload {
   to: string;
@@ -146,13 +150,35 @@ const outboxInterval = setInterval(async () => {
   }
 }, 3000);
 
+// Every 60s, release stock held by abandoned orders (see order-expiry.service.ts).
+// Without this, an unpaid checkout would keep its stock reserved forever.
+// Same overlap guard as the outbox poller; safe across several worker instances.
+let sweepInProgress = false;
+async function runExpirySweep() {
+  if (sweepInProgress) return;
+  sweepInProgress = true;
+  try {
+    await expireStaleOrders();
+  } catch (err) {
+    logger.error({ err }, "Order expiry sweep failed");
+  } finally {
+    sweepInProgress = false;
+  }
+}
+const expiryInterval = setInterval(runExpirySweep, 60_000);
+void runExpirySweep(); // also once at startup, to catch up after downtime
+
 /**
- * Stops the poller first (so no new work is started), then closes the worker,
+ * Stops the pollers first (so no new work is started), then closes the worker,
  * queue and database connection before exiting.
  */
 async function shutdown(signal: string) {
-  logger.info({ signal }, "Stopping email worker and outbox poller");
+  logger.info(
+    { signal },
+    "Stopping email worker, outbox poller and expiry sweeper",
+  );
   clearInterval(outboxInterval);
+  clearInterval(expiryInterval);
   await emailWorker.close();
   await bullMqQueueService.close();
   await prisma.$disconnect();
@@ -164,4 +190,7 @@ process.on("SIGINT", () => {
 process.on("SIGTERM", () => {
   void shutdown("SIGTERM");
 });
-logger.info({ queueName }, "Email worker and outbox publisher started");
+logger.info(
+  { queueName },
+  "Email worker, outbox publisher and order expiry sweeper started",
+);

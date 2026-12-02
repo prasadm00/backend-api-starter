@@ -2,8 +2,8 @@
 // Run from the project root (paths resolve against process.cwd()). It checks that:
 //  1. every relative import in src/**/*.ts points at an existing file, and
 //  2. a few high-risk code fragments (the `mustContain` list below) are still present.
-// Exits 1 if any check fails. The invariant checks are plain substring matches, so
-// they break if the guarded code is reformatted or renamed.
+// Exits 1 if any check fails. The invariant checks are whitespace-insensitive substring
+// matches: reformatting is fine, but renaming the guarded code breaks them.
 import { readdirSync, readFileSync, statSync, existsSync } from "node:fs";
 import { join, resolve, dirname, extname } from "node:path";
 const root = process.cwd();
@@ -31,9 +31,15 @@ for (const path of source) {
     }
   }
 }
+// Whitespace is ignored on both sides, so a formatter splitting a call across lines
+// doesn't trip the check; only a real code change does.
+const squash = (s) => s.replace(/\s+/g, "");
 function mustContain(path, needle) {
   const full = join(root, path);
-  if (!existsSync(full) || !readFileSync(full, "utf8").includes(needle)) {
+  if (
+    !existsSync(full) ||
+    !squash(readFileSync(full, "utf8")).includes(squash(needle))
+  ) {
     console.error("Missing invariant:", path, needle);
     errors++;
   }

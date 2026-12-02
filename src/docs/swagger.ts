@@ -46,7 +46,7 @@ export const swaggerDocument = {
       "",
       "**Authentication:** call `POST /api/v1/auth/login`, copy `data.accessToken`, then click **Authorize** and paste it. Roles (`USER`, `ADMIN`) are read from the database on each request.",
       "",
-      "**Typical purchase flow:** `POST /orders` (reserves stock for 60 min) -> `POST /orders/{id}/checkout` (needs > 31 min of reservation left) -> pay on the Stripe page -> Stripe calls `POST /webhooks/stripe` -> poll `GET /orders/{id}/payment`.",
+      "**Typical purchase flow:** `POST /orders` (reserves stock for 60 min) -> `POST /orders/{id}/checkout` (start within ~24 min: needs > 36 min of reservation left) -> pay on the Stripe page -> Stripe calls `POST /webhooks/stripe` -> poll `GET /orders/{id}/payment`.",
       "",
       "**Errors:** all errors use the `ErrorResponse` shape. Validation failures return `422`.",
     ].join("\n"),
@@ -610,6 +610,16 @@ export const swaggerDocument = {
                 type: "boolean",
                 description: "Set when the session is not paid yet",
               },
+              orderExpired: {
+                type: "boolean",
+                description:
+                  "Expired/failed session events: true if this event released the order's stock",
+              },
+              needsReconciliation: {
+                type: "boolean",
+                description:
+                  "Payment captured but not applied; recorded for manual refund/fix",
+              },
             },
           },
         },
@@ -979,7 +989,7 @@ export const swaggerDocument = {
         tags: ["Orders"],
         summary: "Cancel an order and release reserved stock (owner or ADMIN)",
         description:
-          "Only `PENDING_PAYMENT` orders can be cancelled, and only before checkout has started. Once a Stripe session exists the order cannot be cancelled.",
+          "Only `PENDING_PAYMENT` orders can be cancelled. If checkout was started, the Stripe session is closed first; stock is released only once Stripe confirms it can no longer be paid. Returns 409 if the customer already paid.",
         security: bearer,
         parameters: [idParam("Order ID")],
         responses: {
@@ -1001,9 +1011,9 @@ export const swaggerDocument = {
         description: [
           "Returns a Stripe-hosted `checkoutUrl`; redirect the customer there.",
           "",
-          "Rules, in order: order must exist (404), belong to the caller (403), be `PENDING_PAYMENT` (400), and have **more than 31 minutes** of reservation left (409).",
+          "Rules, in order: order must exist (404), belong to the caller (403), be `PENDING_PAYMENT` (400). If an open session already exists, the same URL is returned. Otherwise a new session needs **more than 36 minutes** of reservation left (409): Stripe sessions must last 30 minutes and ours end 5 minutes before the reservation.",
           "",
-          "If an open session already exists for the order, the same URL is returned. If that session has expired, a 409 asks you to cancel and create a new order. No request body.",
+          "If the previous session expired unpaid, the order is expired and its stock released, and a 409 asks the client to create a new order. Card payments only. No request body.",
         ].join("\n"),
         security: bearer,
         parameters: [idParam("Order ID")],
@@ -1043,7 +1053,9 @@ export const swaggerDocument = {
         description: [
           "Called by Stripe, not by clients. The body is parsed raw so the `stripe-signature` header can be verified.",
           "",
-          "Only `checkout.session.completed` with `payment_status = paid` changes anything. In one database transaction it marks the order `PAID`, converts reserved stock into a sale, marks the payment `COMPLETED` and queues the confirmation email via the outbox.",
+          "Handled events: `checkout.session.completed` / `checkout.session.async_payment_succeeded` with `payment_status = paid` mark the order `PAID` in one transaction (stock becomes a sale, payment `COMPLETED`, confirmation email queued via the outbox). `checkout.session.expired` / `checkout.session.async_payment_failed` expire the order and release its stock. Other types are acknowledged and ignored.",
+          "",
+          "A captured payment that can never be applied (amount mismatch, order no longer pending) is stored as a `NEEDS_RECONCILIATION` PaymentEvent and answered with 200 + `needsReconciliation: true`, so Stripe stops retrying and an operator can refund it.",
           "",
           "Duplicate deliveries are detected by the unique Stripe event id and acknowledged with `duplicate: true`.",
         ].join("\n"),
@@ -1061,7 +1073,7 @@ export const swaggerDocument = {
           "400": err("Event missing matching order or payment fields"),
           "401": err("Missing or invalid Stripe signature"),
           "409": err(
-            "Amount mismatch, or paid session for an unavailable order (manual reconciliation)",
+            "Transient conflict (e.g. concurrent state change); Stripe retries",
           ),
           "503": E503,
         },

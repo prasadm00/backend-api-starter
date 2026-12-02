@@ -3,6 +3,7 @@
 A high-performance, resilient, and secure **E-Commerce Backend API** built with **Node.js 22**, **Express 5**, **TypeScript**, **Prisma 7**, **PostgreSQL 16**, **Redis 7**, **BullMQ**, and **Stripe**.
 
 This backend implements a complete, fault-tolerant e-commerce lifecycle:
+
 1. **Authentication & Identity**: Argon2 password hashing, stateless short-lived JWT access tokens, cryptographically secure opaque refresh tokens stored as SHA-256 digests in HttpOnly cookies, and strict Google OAuth 2.0 / OIDC with PKCE.
 2. **Product & Inventory Management**: Full product CRUD with Zod validation, role-based access control (`ADMIN` vs `USER`), and high-performance Redis cache-aside with graceful fallback to PostgreSQL.
 3. **Atomic Stock Reservation**: Concurrency-safe order placement preventing overselling under heavy load via database-level transaction row locks and conditional decrements.
@@ -73,6 +74,8 @@ sequenceDiagram
 
 ### 2. Stripe Checkout & Idempotent Webhook Finalization
 
+> Full payment documentation (local setup, every rule, expiry sweeper, error codes, troubleshooting, production checklist): [`src/modules/payments/README.md`](src/modules/payments/README.md)
+
 ```mermaid
 sequenceDiagram
     autonumber
@@ -83,7 +86,7 @@ sequenceDiagram
     participant Worker as BullMQ Worker
 
     Customer->>API: POST /api/v1/orders/:id/checkout
-    API->>DB: Verify caller ownership, status = PENDING_PAYMENT, expiresAt > now
+    API->>DB: Verify caller ownership, status = PENDING_PAYMENT, > 36 min of reservation left
     API->>Stripe: Create Checkout Session (idempotencyKey: checkout:{orderId})
     Stripe-->>API: Session ID & Payment URL
     API->>DB: Store pending Payment record (stripeSessionId)
@@ -145,24 +148,26 @@ erDiagram
 
 ## 🔒 Security & Resilience Invariants
 
-| Invariant | Implementation Mechanism | Threat Mitigated |
-|---|---|---|
-| **Token Theft & Replay** | Opaque cryptographically random tokens; only SHA-256 hashes (`tokenHash`) stored in DB; transported via `HttpOnly`, `SameSite: strict` cookies. Atomic token rotation with compare-and-swap. | Cross-Site Scripting (XSS), token replay attacks, database leak exposure. |
-| **Overselling Race Conditions** | Atomic conditional inventory reservation (`availableQuantity >= quantity`) inside a database transaction with price snapshotting. | Concurrency race conditions, negative inventory, checkout price tampering. |
-| **Webhook Forgery & Duplicates** | Raw request body parsing before `express.json()`; cryptographic HMAC signature verification; unique `providerEventId` deduplication in DB transaction. | Man-in-the-middle forging, payment replay attacks, double fulfillment. |
-| **Crash Consistency Gap** | Transactional Outbox Pattern: events committed to PostgreSQL in the exact same transaction as the domain change, then asynchronously drained into BullMQ. | Lost events caused by Redis / network outages occurring right after database commit. |
-| **Privilege Escalation** | RBAC middleware re-verifies account active status and current roles against PostgreSQL on sensitive routes. | Stale JWT claims after role demotion or account deactivation (`DISABLED`). |
+| Invariant                        | Implementation Mechanism                                                                                                                                                                     | Threat Mitigated                                                                     |
+| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| **Token Theft & Replay**         | Opaque cryptographically random tokens; only SHA-256 hashes (`tokenHash`) stored in DB; transported via `HttpOnly`, `SameSite: strict` cookies. Atomic token rotation with compare-and-swap. | Cross-Site Scripting (XSS), token replay attacks, database leak exposure.            |
+| **Overselling Race Conditions**  | Atomic conditional inventory reservation (`availableQuantity >= quantity`) inside a database transaction with price snapshotting.                                                            | Concurrency race conditions, negative inventory, checkout price tampering.           |
+| **Webhook Forgery & Duplicates** | Raw request body parsing before `express.json()`; cryptographic HMAC signature verification; unique `providerEventId` deduplication in DB transaction.                                       | Man-in-the-middle forging, payment replay attacks, double fulfillment.               |
+| **Crash Consistency Gap**        | Transactional Outbox Pattern: events committed to PostgreSQL in the exact same transaction as the domain change, then asynchronously drained into BullMQ.                                    | Lost events caused by Redis / network outages occurring right after database commit. |
+| **Privilege Escalation**         | RBAC middleware re-verifies account active status and current roles against PostgreSQL on sensitive routes.                                                                                  | Stale JWT claims after role demotion or account deactivation (`DISABLED`).           |
 
 ---
 
 ## 🚀 Quick Start Guide
 
 ### Prerequisites
+
 - **Node.js**: v20+ (tested on Node v26 and v22)
 - **npm**: v10+
 - **Docker & Docker Compose**: (for containerized DB and Redis)
 
 ### 1. Installation & Environment Configuration
+
 ```bash
 # Clone the repository and enter directory
 cd 01-backend-api
@@ -175,6 +180,7 @@ cp .env.example .env
 ```
 
 Ensure `.env` contains valid configuration:
+
 ```env
 PORT=3000
 NODE_ENV=development
@@ -188,6 +194,7 @@ STRIPE_WEBHOOK_SECRET=whsec_placeholder
 ```
 
 ### 2. Database & Redis Setup
+
 ```bash
 # Start PostgreSQL (port 5433) and Redis (port 6379)
 docker compose up -d db cache
@@ -209,6 +216,7 @@ ADMIN_EMAIL=admin@example.com ADMIN_PASSWORD=AdminSecurePassword123! npm run see
 ```
 
 ### 3. Build & Run Application
+
 ```bash
 # Static typecheck
 npm run typecheck
@@ -224,6 +232,7 @@ npm run worker
 ```
 
 The server will start on `http://localhost:3000`.
+
 - **Health Live**: `GET http://localhost:3000/health/live`
 - **Health Ready**: `GET http://localhost:3000/health/ready`
 - **Swagger Documentation UI**: `http://localhost:3000/docs/`
@@ -241,6 +250,7 @@ NODE_ENV=test npm test
 ```
 
 ### Verified Test Matrix
+
 - ✅ **Task 19 & 20**: RBAC Middleware & Admin Health Integration (401 unauthenticated, 403 USER forbidden, 200 ADMIN allowed).
 - ✅ **Task 21**: Redis Connection & Infrastructure Integration (`SET health:redis ok`, `GET health:redis`).
 - ✅ **Task 22 & 23**: Queue Abstraction & `USER_REGISTERED` post-commit event publishing.
@@ -252,29 +262,29 @@ NODE_ENV=test npm test
 
 ## 📚 API Endpoints Summary
 
-| Method | Endpoint | Access | Description |
-|---|---|---|---|
-| `POST` | `/api/v1/auth/register` | Public | Register new customer; publishes `USER_REGISTERED` event |
-| `POST` | `/api/v1/auth/login` | Public | Authenticate credentials; returns access JWT and sets HttpOnly refresh cookie |
-| `POST` | `/api/v1/auth/refresh` | Public (Cookie) | Atomic single-use refresh token rotation |
-| `POST` | `/api/v1/auth/logout` | Authenticated | Revoke refresh token and clear cookie |
-| `GET` | `/api/v1/users/me` | Authenticated | Fetch current authenticated user profile |
-| `GET` | `/api/v1/products` | Public | Paginated product list with search and Redis caching |
-| `GET` | `/api/v1/products/:id` | Public | Single product details (cached with Redis cache-aside) |
-| `POST` | `/api/v1/products` | `ADMIN` | Create new product and inventory record; invalidates cache |
-| `PATCH` | `/api/v1/products/:id` | `ADMIN` | Update product details; invalidates cache |
-| `PATCH` | `/api/v1/products/:id/status` | `ADMIN` | Activate or deactivate product |
-| `POST` | `/api/v1/orders` | Authenticated | Atomically reserve inventory and create pending order |
-| `GET` | `/api/v1/orders` | Authenticated | List caller's orders (with pagination) |
-| `GET` | `/api/v1/orders/:id` | Owner or `ADMIN` | View order details and line item snapshots |
-| `POST` | `/api/v1/orders/:id/cancel` | Owner or `ADMIN` | Cancel order and release reserved inventory |
-| `POST` | `/api/v1/orders/:id/checkout` | Authenticated | Create Stripe Checkout session for pending order |
-| `GET` | `/api/v1/orders/:id/payment` | Owner or `ADMIN` | Inspect payment status for order |
-| `POST` | `/api/v1/webhooks/stripe` | Stripe Signature | Signature-verified idempotent Stripe webhook processor |
-| `GET` | `/health/live` | Public | Process liveness check |
-| `GET` | `/health/ready` | Public | Dependency readiness check (PostgreSQL & Redis) |
-| `GET` | `/docs` | Public | Interactive Swagger API documentation UI |
-| `GET` | `/docs/json` | Public | Raw OpenAPI 3.0 JSON specification |
+| Method  | Endpoint                      | Access           | Description                                                                   |
+| ------- | ----------------------------- | ---------------- | ----------------------------------------------------------------------------- |
+| `POST`  | `/api/v1/auth/register`       | Public           | Register new customer; publishes `USER_REGISTERED` event                      |
+| `POST`  | `/api/v1/auth/login`          | Public           | Authenticate credentials; returns access JWT and sets HttpOnly refresh cookie |
+| `POST`  | `/api/v1/auth/refresh`        | Public (Cookie)  | Atomic single-use refresh token rotation                                      |
+| `POST`  | `/api/v1/auth/logout`         | Authenticated    | Revoke refresh token and clear cookie                                         |
+| `GET`   | `/api/v1/users/me`            | Authenticated    | Fetch current authenticated user profile                                      |
+| `GET`   | `/api/v1/products`            | Public           | Paginated product list with search and Redis caching                          |
+| `GET`   | `/api/v1/products/:id`        | Public           | Single product details (cached with Redis cache-aside)                        |
+| `POST`  | `/api/v1/products`            | `ADMIN`          | Create new product and inventory record; invalidates cache                    |
+| `PATCH` | `/api/v1/products/:id`        | `ADMIN`          | Update product details; invalidates cache                                     |
+| `PATCH` | `/api/v1/products/:id/status` | `ADMIN`          | Activate or deactivate product                                                |
+| `POST`  | `/api/v1/orders`              | Authenticated    | Atomically reserve inventory and create pending order                         |
+| `GET`   | `/api/v1/orders`              | Authenticated    | List caller's orders (with pagination)                                        |
+| `GET`   | `/api/v1/orders/:id`          | Owner or `ADMIN` | View order details and line item snapshots                                    |
+| `POST`  | `/api/v1/orders/:id/cancel`   | Owner or `ADMIN` | Cancel order and release reserved inventory                                   |
+| `POST`  | `/api/v1/orders/:id/checkout` | Authenticated    | Create Stripe Checkout session for pending order                              |
+| `GET`   | `/api/v1/orders/:id/payment`  | Owner or `ADMIN` | Inspect payment status for order                                              |
+| `POST`  | `/api/v1/webhooks/stripe`     | Stripe Signature | Signature-verified idempotent Stripe webhook processor                        |
+| `GET`   | `/health/live`                | Public           | Process liveness check                                                        |
+| `GET`   | `/health/ready`               | Public           | Dependency readiness check (PostgreSQL & Redis)                               |
+| `GET`   | `/docs`                       | Public           | Interactive Swagger API documentation UI                                      |
+| `GET`   | `/docs/json`                  | Public           | Raw OpenAPI 3.0 JSON specification                                            |
 
 ---
 
@@ -303,14 +313,14 @@ Detailed engineering guides are organized in the [`docs/`](docs/) directory:
 
 ## 📜 Key NPM Scripts
 
-| Script | Command | Purpose |
-|---|---|---|
-| `npm run dev` | `tsx watch src/server.ts` | Starts development server with live reload |
-| `npm run typecheck` | `tsc --noEmit` | Strict static type checking |
-| `npm run build` | `tsc --noEmit && esbuild ...` | Compiles and bundles API server & worker to `dist/` |
-| `npm start` | `node dist/server.js` | Runs compiled production API server |
-| `npm run worker` | `tsx src/workers/email.worker.ts` | Runs BullMQ email worker in development |
-| `npm run worker:prod` | `node dist/workers/email.worker.js` | Runs compiled production background worker |
-| `npm test` | `tsx --test src/tests/*.test.ts` | Executes full automated test suite |
-| `npm run migrate` | `prisma migrate dev` | Applies Prisma migrations |
-| `npm run seed:admin` | `tsx scripts/seed-admin.ts` | Seeds an admin user safely using environment variables |
+| Script                | Command                             | Purpose                                                |
+| --------------------- | ----------------------------------- | ------------------------------------------------------ |
+| `npm run dev`         | `tsx watch src/server.ts`           | Starts development server with live reload             |
+| `npm run typecheck`   | `tsc --noEmit`                      | Strict static type checking                            |
+| `npm run build`       | `tsc --noEmit && esbuild ...`       | Compiles and bundles API server & worker to `dist/`    |
+| `npm start`           | `node dist/server.js`               | Runs compiled production API server                    |
+| `npm run worker`      | `tsx src/workers/email.worker.ts`   | Runs BullMQ email worker in development                |
+| `npm run worker:prod` | `node dist/workers/email.worker.js` | Runs compiled production background worker             |
+| `npm test`            | `tsx --test src/tests/*.test.ts`    | Executes full automated test suite                     |
+| `npm run migrate`     | `prisma migrate dev`                | Applies Prisma migrations                              |
+| `npm run seed:admin`  | `tsx scripts/seed-admin.ts`         | Seeds an admin user safely using environment variables |

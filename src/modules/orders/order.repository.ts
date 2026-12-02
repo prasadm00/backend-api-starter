@@ -235,6 +235,8 @@ export async function listUserOrders(userId: string, query: OrderQueryInput) {
  * Cancels a PENDING_PAYMENT order and returns its reserved stock to available, atomically.
  *
  * @param userId Caller's id; must own the order unless `isAdmin` is true.
+ * @param options.checkoutClosed The caller has confirmed with Stripe that the order's
+ *   Checkout session can no longer be paid; PENDING payments are then marked FAILED.
  * @returns The order (with items) after cancellation.
  * @throws {NotFoundError} 404 order not found.
  * @throws {ForbiddenError} 403 caller is neither the owner nor an admin.
@@ -246,6 +248,7 @@ export async function cancelOrderAndReleaseStock(
   orderId: string,
   userId?: string,
   isAdmin: boolean = false,
+  options: { checkoutClosed?: boolean } = {},
 ) {
   return prisma.$transaction(async (tx) => {
     const order = await tx.order.findUnique({
@@ -269,11 +272,12 @@ export async function cancelOrderAndReleaseStock(
       );
     }
 
-    // Never release stock while a Stripe Checkout may still be payable.
+    // Never release stock while a Stripe Checkout may still be payable. The service
+    // closes the Stripe session first and passes `checkoutClosed` once that is proven.
     const pendingPayment = await tx.payment.findFirst({
       where: { orderId, status: "PENDING" },
     });
-    if (pendingPayment)
+    if (pendingPayment && !options.checkoutClosed)
       throw new ConflictError(
         "Checkout was initiated; complete payment or contact support",
       );
@@ -284,21 +288,12 @@ export async function cancelOrderAndReleaseStock(
     });
     if (cancelled.count !== 1)
       throw new ConflictError("Order was already finalized");
-    // 1. Release reserved stock
-    for (const item of order.items) {
-      const updated = await tx.inventory.updateMany({
-        where: {
-          productId: item.productId,
-          reservedQuantity: { gte: item.quantity },
-        },
-        data: {
-          availableQuantity: { increment: item.quantity },
-          reservedQuantity: { decrement: item.quantity },
-        },
-      });
-      if (updated.count !== 1)
-        throw new ConflictError("Inventory reservation mismatch");
-    }
+    // 1. Release reserved stock, and close out the abandoned payment attempt.
+    await releaseReservedStock(tx, order.items);
+    await tx.payment.updateMany({
+      where: { orderId, status: "PENDING" },
+      data: { status: "FAILED" },
+    });
 
     // 2. Mark order CANCELLED
     const updatedOrder = await tx.order.findUniqueOrThrow({
@@ -307,5 +302,85 @@ export async function cancelOrderAndReleaseStock(
     });
 
     return updatedOrder;
+  });
+}
+
+/**
+ * Returns reserved stock to available for each item. Must run inside a transaction.
+ *
+ * The `gte` guard keeps `reservedQuantity` from going negative; a mismatch means the
+ * counters are inconsistent, so the whole transaction is aborted.
+ *
+ * @throws {ConflictError} 409 when an item's reservation is missing.
+ */
+async function releaseReservedStock(
+  tx: Prisma.TransactionClient,
+  items: { productId: string; quantity: number }[],
+) {
+  for (const item of items) {
+    const updated = await tx.inventory.updateMany({
+      where: {
+        productId: item.productId,
+        reservedQuantity: { gte: item.quantity },
+      },
+      data: {
+        availableQuantity: { increment: item.quantity },
+        reservedQuantity: { decrement: item.quantity },
+      },
+    });
+    if (updated.count !== 1)
+      throw new ConflictError("Inventory reservation mismatch");
+  }
+}
+
+/**
+ * Marks a PENDING_PAYMENT order EXPIRED, releases its stock and fails any PENDING
+ * payment, atomically.
+ *
+ * Safe to call repeatedly or concurrently (sweeper, webhook, checkout): the
+ * conditional status update lets exactly one caller win; the rest get `expired: false`.
+ * Callers must already have confirmed the order can no longer be paid.
+ *
+ * @returns `expired: true` if this call performed the expiry.
+ */
+export async function expireOrderAndReleaseStock(orderId: string) {
+  return prisma.$transaction(async (tx) => {
+    const transitioned = await tx.order.updateMany({
+      where: { id: orderId, status: "PENDING_PAYMENT" },
+      data: { status: "EXPIRED" },
+    });
+    if (transitioned.count !== 1) return { expired: false };
+
+    const items = await tx.orderItem.findMany({
+      where: { orderId },
+      select: { productId: true, quantity: true },
+    });
+    await releaseReservedStock(tx, items);
+    await tx.payment.updateMany({
+      where: { orderId, status: "PENDING" },
+      data: { status: "FAILED" },
+    });
+    return { expired: true };
+  });
+}
+
+/**
+ * Finds PENDING_PAYMENT orders whose reservation ended before `cutoff`, oldest first,
+ * with their latest payment (if any) so the caller can check the Stripe session.
+ */
+export async function findExpiredPendingOrders(cutoff: Date, limit: number) {
+  return prisma.order.findMany({
+    where: { status: "PENDING_PAYMENT", expiresAt: { lt: cutoff } },
+    orderBy: { expiresAt: "asc" },
+    take: limit,
+    select: {
+      id: true,
+      expiresAt: true,
+      payments: {
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: 1,
+        select: { id: true, status: true, stripeSessionId: true },
+      },
+    },
   });
 }

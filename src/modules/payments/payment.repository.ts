@@ -1,9 +1,9 @@
 import { prisma } from "../../config/prisma.js";
 import { Prisma } from "@prisma/client";
 import {
-  BadRequestError,
   ConflictError,
   NotFoundError,
+  ReconciliationRequiredError,
 } from "../../errors/AppError.js";
 import { logger } from "../../common/logger.js";
 
@@ -56,8 +56,11 @@ export async function findPaymentByOrderId(orderId: string) {
  *
  * @returns `alreadyProcessed: true` for duplicate deliveries or already-paid
  *          orders (no stock is touched), otherwise the updated order and payment.
- * @throws {ConflictError} 409 on amount/currency mismatch, unlinked session,
- *         unavailable (cancelled/expired) order, or a concurrent state change.
+ * @throws {ReconciliationRequiredError} 409 when the payment can never be applied
+ *         automatically: amount/currency mismatch, order no longer PENDING_PAYMENT
+ *         (cancelled/expired), or inventory counters that don't match the order.
+ * @throws {ConflictError} 409 for possibly transient states (session not linked yet,
+ *         concurrent state change); Stripe's retry will re-evaluate them.
  */
 export async function finalizePaymentAndStockAtomic(params: {
   providerEventId: string;
@@ -125,7 +128,7 @@ export async function finalizePaymentAndStockAtomic(params: {
           },
           "Payment finalize rejected: Stripe amount or currency differs from the order",
         );
-        throw new ConflictError(
+        throw new ReconciliationRequiredError(
           "Stripe amount or currency differs from the order",
         );
       }
@@ -142,7 +145,10 @@ export async function finalizePaymentAndStockAtomic(params: {
         });
         return { alreadyProcessed: true, order, payment };
       }
-      if (order.status !== "PENDING_PAYMENT" || order.expiresAt <= new Date()) {
+      // PENDING_PAYMENT means the stock is still reserved for this order, so the payment
+      // can be applied even if `expiresAt` has just passed (webhooks can arrive late).
+      // Only the expiry sweeper releases a reservation, and it checks Stripe first.
+      if (order.status !== "PENDING_PAYMENT") {
         logger.error(
           {
             eventId: params.providerEventId,
@@ -154,7 +160,7 @@ export async function finalizePaymentAndStockAtomic(params: {
           "Customer paid but order is cancelled/expired: manual reconciliation (refund) required",
         );
         // A paid session for a cancelled/expired order requires operator reconciliation.
-        throw new ConflictError(
+        throw new ReconciliationRequiredError(
           "Paid Stripe session refers to an unavailable order; reconcile payment manually",
         );
       }
@@ -162,11 +168,7 @@ export async function finalizePaymentAndStockAtomic(params: {
       // The WHERE re-checks status and expiry, so if a concurrent cancel/expiry
       // won the race, 0 rows change and we abort instead of overwriting it.
       const transitioned = await tx.order.updateMany({
-        where: {
-          id: order.id,
-          status: "PENDING_PAYMENT",
-          expiresAt: { gt: new Date() },
-        },
+        where: { id: order.id, status: "PENDING_PAYMENT" },
         data: { status: "PAID" },
       });
       if (transitioned.count !== 1)
@@ -184,8 +186,10 @@ export async function finalizePaymentAndStockAtomic(params: {
           },
           data: { reservedQuantity: { decrement: item.quantity } },
         });
+        // Inventory counters disagree with the order: data is inconsistent and a
+        // retry can't fix it, so flag it for a human instead of retrying for days.
         if (stock.count !== 1)
-          throw new ConflictError("Reserved inventory mismatch");
+          throw new ReconciliationRequiredError("Reserved inventory mismatch");
       }
       // Step 7 - Record the payment as completed.
       const updatedPayment = await tx.payment.update({
@@ -236,6 +240,42 @@ export async function finalizePaymentAndStockAtomic(params: {
         return { alreadyProcessed: true, order: null, payment: null };
       }
     }
+    throw error;
+  }
+}
+
+/**
+ * Durably records a payment that needs a human (refund or manual fix).
+ *
+ * Runs outside the rolled-back finalize transaction so the record survives. Keyed on
+ * the Stripe event id, so it also stops further automatic processing of that event:
+ * a redelivery hits the unique index and is treated as already handled.
+ *
+ * Find open cases with: processingStatus = 'NEEDS_RECONCILIATION'.
+ */
+export async function recordReconciliationEvent(params: {
+  providerEventId: string;
+  eventType: string;
+  orderId: string;
+  errorMessage: string;
+}) {
+  try {
+    await prisma.paymentEvent.create({
+      data: {
+        providerEventId: params.providerEventId,
+        eventType: params.eventType,
+        processingStatus: "NEEDS_RECONCILIATION",
+        orderId: params.orderId,
+        errorMessage: params.errorMessage.slice(0, 500),
+      },
+    });
+  } catch (error) {
+    // Already recorded by an earlier delivery of the same event: nothing to do.
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === "P2002"
+    )
+      return;
     throw error;
   }
 }

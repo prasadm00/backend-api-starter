@@ -2,8 +2,8 @@
  * BullMQ (Redis) queue publisher.
  *
  * Implements `QueueService` for the "ecommerce-events" queue. Each publish is
- * also recorded in the in-memory `localQueueService`, and BullMQ errors are logged
- * rather than thrown, so a Redis problem does not fail the caller.
+ * also recorded in the in-memory `localQueueService`. BullMQ errors are thrown so
+ * the transactional outbox (the only caller) can retry instead of losing events.
  */
 import { Queue, type ConnectionOptions } from "bullmq";
 import type { QueueService } from "./queue.interface.js";
@@ -64,8 +64,9 @@ export class BullMqQueueService implements QueueService {
    * @param jobId Optional idempotency key. BullMQ ignores an add whose jobId already
    *   exists, so passing a stable id (the outbox passes the row id) avoids duplicate jobs.
    *
-   * Never throws for BullMQ failures: they are logged and only the local record
-   * remains. Callers therefore cannot detect a failed enqueue from this method.
+   * @throws When the queue is unavailable or Redis rejects the job (outside tests).
+   *   The outbox relies on this: it only stamps `publishedAt` after a successful
+   *   enqueue, so a throw leaves the row pending and it is retried on the next poll.
    */
   async publish(
     eventName: string,
@@ -75,23 +76,30 @@ export class BullMqQueueService implements QueueService {
     // Always record locally first, so the event is visible even without Redis.
     await localQueueService.publish(eventName, payload);
 
+    // Tests run without Redis by design; the local record above is the whole publish.
+    if (env.NODE_ENV === "test") return;
+
     const q = this.getQueue();
-    if (q) {
-      try {
-        await q.add(eventName, payload, {
-          ...(jobId ? { jobId } : {}),
-          attempts: 4,
-          backoff: { type: "exponential", delay: 1000 },
-          removeOnComplete: 500,
-          removeOnFail: 500,
-        });
-        logger.info({ eventName, jobId }, "BullMQ job enqueued");
-      } catch (err) {
-        logger.warn(
-          { err, eventName },
-          "Failed to push to BullMQ queue; recorded locally",
-        );
-      }
+    if (!q) {
+      // Must throw: the outbox only marks an event published when this resolves,
+      // so silently returning here would drop the email for good.
+      throw new Error("BullMQ queue unavailable; event not enqueued");
+    }
+    try {
+      await q.add(eventName, payload, {
+        ...(jobId ? { jobId } : {}),
+        attempts: 4,
+        backoff: { type: "exponential", delay: 1000 },
+        removeOnComplete: 500,
+        removeOnFail: 500,
+      });
+      logger.info({ eventName, jobId }, "BullMQ job enqueued");
+    } catch (err) {
+      logger.warn(
+        { err, eventName, jobId },
+        "Failed to push to BullMQ queue; caller will retry",
+      );
+      throw err;
     }
   }
 

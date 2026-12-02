@@ -9,6 +9,10 @@ import Stripe from "stripe";
 import { env } from "../../config/env.js";
 import { AppError, UnauthorizedError } from "../../errors/AppError.js";
 import { logger } from "../../common/logger.js";
+import { stripeSessionEndsAt } from "./payment.constants.js";
+
+/** Stripe API version this code is written and tested against (the SDK's own version). */
+export const STRIPE_API_VERSION = Stripe.API_VERSION;
 
 /** Lazily created singleton, so the app can boot (and serve non-payment routes) without Stripe keys. */
 let client: Stripe | undefined;
@@ -25,7 +29,12 @@ function getStripe(): Stripe {
     );
     throw new AppError("Stripe is not configured", 503, "PAYMENTS_UNAVAILABLE");
   }
-  return (client ??= new Stripe(env.STRIPE_SECRET_KEY));
+  // Pin the API version explicitly so request/response shapes can't change under us
+  // when the account default changes. Keep the webhook endpoint in the Stripe
+  // Dashboard on the same version so event payloads match these types.
+  return (client ??= new Stripe(env.STRIPE_SECRET_KEY, {
+    apiVersion: STRIPE_API_VERSION,
+  }));
 }
 
 /**
@@ -66,13 +75,21 @@ export async function createStripeCheckoutSession(params: {
   const session = await stripe.checkout.sessions.create(
     {
       mode: "payment",
+      // Cards only: card payments settle synchronously, so `checkout.session.completed`
+      // always carries the final outcome. Delayed methods (bank debits) would complete
+      // the session as "unpaid" and need extra async events and timing rules.
+      // (This API version replaced `payment_method_types` with this field.)
+      allowed_payment_method_types: ["card"],
       customer_email: params.userEmail,
       client_reference_id: params.orderId,
       metadata: { orderId: params.orderId, userId: params.userId },
       line_items: lineItems,
-      // Stripe wants Unix seconds; it requires this to be at least 30 minutes away,
-      // which is why the service refuses checkout with < 31 minutes left.
-      expires_at: Math.floor(params.expiresAt.getTime() / 1000),
+      // Stripe wants Unix seconds and at least 30 minutes from now. The session ends
+      // a few minutes BEFORE our reservation (see payment.constants.ts), so a late
+      // payment can never land on stock that has already been released.
+      expires_at: Math.floor(
+        stripeSessionEndsAt(params.expiresAt).getTime() / 1000,
+      ),
       // These pages are for the customer's browser only. They do NOT confirm
       // payment; only the signed webhook does.
       success_url: `${baseUrl}/checkout/return?result=success&order_id=${encodeURIComponent(params.orderId)}`,
@@ -120,6 +137,35 @@ export async function retrieveCheckoutSession(id: string) {
     "Stripe Checkout session retrieved",
   );
   return session;
+}
+
+/**
+ * Stops a Checkout session from accepting payment, and returns its final state.
+ *
+ * Stripe only lets you expire an `open` session. If the call fails (it was already
+ * completed or expired, possibly by a racing payment), the session is re-read so
+ * the caller always gets the real state. Callers MUST check the returned session:
+ * `status === "complete"` means the customer paid and the order must not be released.
+ *
+ * @throws When Stripe is unreachable on both calls; callers should retry later.
+ */
+export async function expireCheckoutSession(
+  id: string,
+): Promise<Stripe.Checkout.Session> {
+  try {
+    const session = await getStripe().checkout.sessions.expire(id);
+    logger.info({ sessionId: id }, "Stripe Checkout session expired by us");
+    return session;
+  } catch (error) {
+    logger.info(
+      {
+        sessionId: id,
+        reason: error instanceof Error ? error.message : "unknown",
+      },
+      "Stripe session could not be expired; re-reading its state",
+    );
+    return retrieveCheckoutSession(id);
+  }
 }
 
 /**

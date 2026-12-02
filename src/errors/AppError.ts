@@ -68,6 +68,20 @@ export class ConflictError extends AppError {
   }
 }
 
+/**
+ * 409 RECONCILIATION_REQUIRED: a payment was captured but can never be applied
+ * automatically (amount mismatch, order no longer available, inventory mismatch).
+ *
+ * Retrying cannot fix these, so the webhook records them durably instead of
+ * asking Stripe to retry; an operator must refund or fix the order by hand.
+ */
+export class ReconciliationRequiredError extends ConflictError {
+  constructor(message: string) {
+    super(message);
+    this.code = "RECONCILIATION_REQUIRED";
+  }
+}
+
 /** 401 UNAUTHORIZED: credentials or token are missing, invalid or no longer allowed. */
 export class UnauthorizedError extends AppError {
   constructor(message = "Unauthorized") {

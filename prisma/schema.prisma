@@ -106,12 +106,15 @@ model Order {
   createdAt   DateTime    @default(now())
   updatedAt   DateTime    @updatedAt
 
-  user     User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // Restrict: orders are financial records; deleting a user must not silently erase them.
+  user     User        @relation(fields: [userId], references: [id], onDelete: Restrict)
   items    OrderItem[]
   payments Payment[]
 
   @@index([userId, createdAt(sort: Desc)])
   @@index([status])
+  // Serves the expiry sweeper: "PENDING_PAYMENT orders whose reservation has ended".
+  @@index([status, expiresAt])
 }
 
 model OrderItem {
@@ -147,7 +150,8 @@ model Payment {
   createdAt             DateTime      @default(now())
   updatedAt             DateTime      @updatedAt
 
-  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  // Restrict: payment history is needed for refunds, disputes and accounting.
+  order Order @relation(fields: [orderId], references: [id], onDelete: Restrict)
 
   @@index([orderId])
 }
@@ -158,9 +162,14 @@ model PaymentEvent {
   providerEventId  String   @unique
   eventType        String
   processedAt      DateTime @default(now())
+  // SUCCESS | SKIPPED_ALREADY_PAID | NEEDS_RECONCILIATION
   processingStatus String   @default("SUCCESS")
+  // Set on NEEDS_RECONCILIATION rows so an operator can find the order and the reason.
+  orderId          String?
+  errorMessage     String?
 
   @@index([provider, providerEventId])
+  @@index([processingStatus])
 }
 
 model OAuthAccount {

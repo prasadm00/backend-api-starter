@@ -7,6 +7,7 @@ import {
 import type { CreateOrderInput, OrderQueryInput } from "./order.types.js";
 import { ForbiddenError, NotFoundError } from "../../errors/AppError.js";
 import { logger } from "../../common/logger.js";
+import { closeCheckoutForOrder } from "../payments/payment.service.js";
 
 /*
  * Order business rules: who may see or cancel an order, and keeping the product
@@ -86,7 +87,9 @@ export async function getUserOrders(userId: string, query: OrderQueryInput) {
 /**
  * Cancels an order and releases its reserved stock; owner or ADMIN only.
  *
- * The ownership check and the state rules run inside the repository transaction.
+ * Works during checkout too: an open Stripe session is closed first, so the stock is
+ * only released once Stripe confirms the order can no longer be paid. The ownership
+ * check and state rules run again inside the repository transaction.
  * Product caches are cleared afterwards because stock levels changed.
  *
  * @param roles Caller's roles; `ADMIN` may cancel any order.
@@ -94,7 +97,8 @@ export async function getUserOrders(userId: string, query: OrderQueryInput) {
  * @throws {NotFoundError} 404 order not found.
  * @throws {ForbiddenError} 403 caller is neither the owner nor an admin.
  * @throws {BadRequestError} 400 order is not pending payment.
- * @throws {ConflictError} 409 checkout already started, or the order was finalized concurrently.
+ * @throws {ConflictError} 409 the customer already paid, the Stripe session couldn't be
+ *   closed, or the order was finalized concurrently.
  */
 export async function cancelOrder(
   orderId: string,
@@ -103,7 +107,25 @@ export async function cancelOrder(
 ) {
   const isAdmin = roles.includes("ADMIN");
   logger.info({ orderId, userId, isAdmin }, "Order cancellation requested");
-  const order = await cancelOrderAndReleaseStock(orderId, userId, isAdmin);
+
+  // Check access BEFORE touching Stripe, so nobody can close another user's checkout.
+  // The repository transaction re-checks all of this; this pass only guards Stripe.
+  const existing = await findOrderByIdRepo(orderId);
+  if (!existing) throw new NotFoundError("Order not found");
+  if (!isAdmin && existing.userId !== userId) {
+    throw new ForbiddenError("You do not have permission to cancel this order");
+  }
+
+  // If checkout was started, close the Stripe session first so the customer can't
+  // pay after their stock is released. Throws 409 if they already paid.
+  const { checkoutClosed } =
+    existing.status === "PENDING_PAYMENT"
+      ? await closeCheckoutForOrder(orderId)
+      : { checkoutClosed: false };
+
+  const order = await cancelOrderAndReleaseStock(orderId, userId, isAdmin, {
+    checkoutClosed,
+  });
   await invalidateProductCaches(order.items.map((item) => item.productId));
   logger.info(
     { orderId, userId, isAdmin, itemCount: order.items.length },
